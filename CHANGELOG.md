@@ -7,6 +7,13 @@ The app version lives in `cz_core.py` (`APP_VERSION`) and is shown in the browse
 
 ## Unreleased
 
+- **Start time with a large LoRA library** (2026-12-01): the menus read the header of
+  every file to label its family, at every start: several minutes with nothing on screen
+  on a shared library of 6,731 LoRAs. The readings are now kept in `cache/file_info.json`
+  (keyed by path, size and mtime), read on 8 threads the first time with a progress line
+  in the log. Measured on that library: 38 s the first time, 0.6 s afterwards; the
+  interface builds in 2 s. `.pt` / `.ckpt` files are no longer opened (they have no
+  header), which also removes their `model_info failed` debug lines.
 - **LoRAs** (2026-11-22): `cz_minimax_lora.py`, the app's own loader, as forward hooks on
   the quantized DiT (nothing is merged, the weight slider re-scales live). Layouts read:
   ComfyUI / ai-toolkit (`diffusion_model.blocks.N.attn.qkv_proj.lora_A`), kohya

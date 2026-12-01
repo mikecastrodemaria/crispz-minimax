@@ -2634,6 +2634,7 @@ def model_info(path, kind="checkpoint"):
     stamp = _file_stamp(path)
     if stamp is None:
         return {}
+    _file_info_disk_load()
     key = (os.path.normcase(os.path.abspath(path)), stamp, kind)
     hit = _FILE_INFO_CACHE.get(key)
     if hit is not None:
@@ -2647,6 +2648,8 @@ def model_info(path, kind="checkpoint"):
         if path.lower().endswith(".gguf"):
             info["variant"] = _FAMILY_LABEL.get(_file_family(path))
             info["format"] = "GGUF " + (_gguf_ftype(path) or "")
+        elif not path.lower().endswith((".safetensors", ".sft")):
+            pass            # a .pt / .ckpt pickle has no header to read: name and size only
         else:
             hdr = _safetensors_header(path)
             info["variant"] = _FAMILY_LABEL.get(engine.family_from_header(hdr))
@@ -2666,7 +2669,86 @@ def model_info(path, kind="checkpoint"):
         _dbg(f"model_info failed {path}: {e}")
     info["format"] = info["format"].strip()
     _FILE_INFO_CACHE[key] = info
+    _FILE_INFO_DIRTY[0] += 1
     return info
+
+
+# The header readings are kept on disk between sessions. A shared library of several
+# thousand LoRAs cost one header read per file at EVERY start (several minutes on a
+# mechanical disk, with nothing on screen): now once, then only for new or changed files
+# (the key carries the size and the mtime).
+_FILE_INFO_DISK = os.path.join(HERE, "cache", "file_info.json")
+_FILE_INFO_DIRTY = [0]
+_FILE_INFO_LOADED = [False]
+_FILE_INFO_LOCK = threading.Lock()
+
+
+def _file_info_disk_load():
+    if _FILE_INFO_LOADED[0]:
+        return
+    with _FILE_INFO_LOCK:
+        if _FILE_INFO_LOADED[0]:
+            return
+        try:
+            with open(_FILE_INFO_DISK, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("families") == sorted(_FAMILY_LABEL):
+                for path, size, mtime, kind, info in data.get("entries", []):
+                    _FILE_INFO_CACHE.setdefault((path, (size, mtime), kind), info)
+                _dbg(f"file info cache: {len(_FILE_INFO_CACHE)} entries read from disk")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            _log(f"file info cache unreadable ({type(e).__name__}: {e}): headers are read again")
+        _FILE_INFO_LOADED[0] = True
+
+
+def _file_info_disk_save():
+    """Writes the cache when something was read since the last save. `families` voids the
+    file when the family table changes (a label read under another table is stale)."""
+    if not _FILE_INFO_DIRTY[0]:
+        return
+    with _FILE_INFO_LOCK:
+        try:
+            os.makedirs(os.path.dirname(_FILE_INFO_DISK), exist_ok=True)
+            entries = [[k[0], k[1][0], k[1][1], k[2], v] for k, v in list(_FILE_INFO_CACHE.items())]
+            tmp = _FILE_INFO_DISK + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"families": sorted(_FAMILY_LABEL), "entries": entries}, f)
+            os.replace(tmp, _FILE_INFO_DISK)
+            _FILE_INFO_DIRTY[0] = 0
+        except Exception as e:
+            _log(f"file info cache not written ({type(e).__name__}: {e}): the next start "
+                 f"reads the headers again")
+
+
+def _labels(rels, resolve, kind):
+    """[(label, rel)] for a menu. The files not in the cache yet are read on a few threads
+    (the wait is the disk), with a line in the log when there are many: a silent start
+    of several minutes looks like a hang."""
+    _file_info_disk_load()
+    paths = [resolve(rel) for rel in rels]
+    todo = []
+    for path in paths:
+        stamp = _file_stamp(path)
+        if stamp is not None and (os.path.normcase(os.path.abspath(path)), stamp, kind) \
+                not in _FILE_INFO_CACHE:
+            todo.append(path)
+    if len(todo) > 200:
+        _log(f"reading the header of {len(todo)} {kind} file(s) to label the menu, once: "
+             f"they are cached for the next starts ...")
+    if len(todo) > 16:
+        from concurrent.futures import ThreadPoolExecutor
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for i, _ in enumerate(ex.map(lambda q: model_info(q, kind), todo), 1):
+                if len(todo) > 200 and i % 1000 == 0:
+                    _log(f"  {i}/{len(todo)} {kind} headers read ({time.time() - t0:.0f}s)")
+        if len(todo) > 200:
+            _log(f"{len(todo)} {kind} headers read in {time.time() - t0:.0f}s")
+    out = [(model_label(rel, path, kind), rel) for rel, path in zip(rels, paths)]
+    _file_info_disk_save()
+    return out
 
 
 def model_label(rel, path, kind="checkpoint"):
@@ -2678,7 +2760,7 @@ def model_label(rel, path, kind="checkpoint"):
 
 def checkpoint_choices():
     """[(label, value)] for the checkpoint menu. The value stays the relative path."""
-    return [(model_label(rel, resolve_checkpoint(rel)), rel) for rel in list_checkpoints()]
+    return _labels(list_checkpoints(), resolve_checkpoint, "checkpoint")
 
 
 def lora_choices():
@@ -2687,7 +2769,7 @@ def lora_choices():
     The family matters more here than anywhere: a LoRA of another model in a shared
     library cannot load here, and until now the only way to find out was to pick
     it and read the refusal."""
-    return [(model_label(rel, resolve_lora_path(rel), "lora"), rel) for rel in list_loras()]
+    return _labels(list_loras(), resolve_lora_path, "lora")
 
 
 def list_loras():
