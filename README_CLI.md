@@ -286,6 +286,14 @@ echo "saved: $dst"
 
 ---
 
+### Exit codes
+
+`0` ok, `1` run error, `2` invalid arguments or spec, `5` graphics card lost or missing:
+stop the series, a retry in the same process cannot work. With `czp`, `3` = operation not
+supported and `4` = no route; the JSON answer also carries `"error_code": "gpu_lost"` (the
+running app quits a few seconds later) or `"error_code": "step_too_slow"` (this image was
+cancelled, the app stays up).
+
 ### Notes
 - MOSS-Image loads from its diffusers repo (bf16, public); single-file DiTs and text
   encoders in the ComfyUI / CivitAI layout load too (bf16, fp8, int8 ConvRot), the 4-bit

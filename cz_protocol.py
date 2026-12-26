@@ -15,7 +15,9 @@ ONLY on that local path: `caps` and the routing never load anything.
 
 Output: always ONE JSON line on stdout. Exit codes:
     0 ok - 1 run error - 2 invalid spec - 3 unsupported op/protocol -
-    4 no route (no instance and no local execution possible).
+    4 no route (no instance and no local execution possible) -
+    5 graphics card lost or missing ("error_code": "gpu_lost"): stop the series;
+    a running instance quits with the same code a few seconds after its answer.
 
 v1: one image per call (the caller loops); spec.guidance, when present, is
 the CFG of THAT call on every op (the instance's slider is restored after it,
@@ -730,6 +732,8 @@ def _run_gen(spec, warnings=None, route="local"):
                                                    seed_used, steps)
                 timings["detail_hands"] = time.time() - t_d
         except Exception as e:
+            if getattr(e, "error_code", None):
+                raise            # cz_gpu: lost card or far too slow, never a warning
             warnings.append(f"detailer skipped: {e}")
     path = build_output_path(None, "local", spec.get("out_dir"), "png",
                              tag=("czp_omni" if refs else "czp_txt2img"),
@@ -858,6 +862,20 @@ def _run_upscale(spec, warnings=None, route="local"):
             "warnings": warnings}
 
 
+def _run_error(e):
+    """The answer for a failed render. `error_code` (and `detail`) only on the errors a
+    caller must tell apart: "gpu_lost" = stop the series, this engine quits;
+    "step_too_slow" = this image was cancelled, the engine stays up."""
+    out = {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
+           "error": f"{type(e).__name__}: {e}",
+           "exit_code": getattr(e, "exit_code", 1)}
+    if getattr(e, "error_code", None):
+        out["error_code"] = e.error_code
+        if getattr(e, "detail", ""):
+            out["detail"] = e.detail
+    return out
+
+
 def handle_upscale_json(spec_json):
     """INSTANCE side (endpoint api_name='cli_upscale')."""
     try:
@@ -868,8 +886,7 @@ def handle_upscale_json(spec_json):
         return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
                 "error": str(e), "exit_code": e.code}
     except Exception as e:
-        return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
-                "error": f"{type(e).__name__}: {e}", "exit_code": 1}
+        return _run_error(e)
 
 
 def handle_edit_json(spec_json):
@@ -885,8 +902,7 @@ def handle_edit_json(spec_json):
         return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
                 "error": str(e), "exit_code": e.code}
     except Exception as e:
-        return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
-                "error": f"{type(e).__name__}: {e}", "exit_code": 1}
+        return _run_error(e)
 
 
 def run_inpaint(spec, warnings=None, route="local"):
@@ -963,8 +979,7 @@ def handle_inpaint_json(spec_json):
         return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
                 "error": str(e), "exit_code": e.code}
     except Exception as e:
-        return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
-                "error": f"{type(e).__name__}: {e}", "exit_code": 1}
+        return _run_error(e)
 
 
 def handle_gen_json(spec_json):
@@ -982,8 +997,7 @@ def handle_gen_json(spec_json):
         return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
                 "error": str(e), "exit_code": e.code}
     except Exception as e:
-        return {"ok": False, "protocol": PROTOCOL, "tool": TOOL,
-                "error": f"{type(e).__name__}: {e}", "exit_code": 1}
+        return _run_error(e)
 
 
 # ----------------------------------------------------------------------------
@@ -1116,9 +1130,13 @@ def main(argv=None):
             res["op"] = "edit"
         return _emit(res, 0)
     except Exception as e:
-        return _emit({"ok": False, "tool": TOOL,
-                      "error": f"{type(e).__name__}: {e}"}, 1)
+        res = _run_error(e)
+        return _emit(res, res["exit_code"])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _code = main()
+    if _code == 5:               # a lost card can hang the normal interpreter exit
+        import cz_gpu
+        cz_gpu._exit_now()
+    sys.exit(_code)

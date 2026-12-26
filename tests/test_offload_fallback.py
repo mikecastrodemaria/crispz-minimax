@@ -1,9 +1,10 @@
 """A card that refuses an offload mode: the ladder down (_place_pipe).
 
 Putting a big model on the card in 'none' copies the whole thing at once, and that can
-fail in the DRIVER rather than in torch's allocator -- "CUDA error: out of memory", or
-the opaque "CUDA error: unknown error". It used to end in a raw traceback. Each mode
-further down needs less VRAM, so the placement walks down the ladder and says so.
+fail in the DRIVER rather than in torch's allocator -- "CUDA error: out of memory". It
+used to end in a raw traceback. Each mode further down needs less VRAM, so the placement
+walks down the ladder and says so. Any other CUDA error is a dead context: no other mode
+is tried (cz_gpu.GpuLost, 2026-12-26).
 
 Neither GPU nor model: the pipe is simulated.
 
@@ -16,20 +17,21 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cz_pipeline as P  # noqa: E402
 
-DRIVER = ("CUDA error: unknown error\n"
+DRIVER = ("CUDA error: out of memory\n"
           "CUDA kernel errors might be asynchronously reported at some other API call")
 
 
 class FakePipe:
     """Refuses every mode listed in `refuse`, records what was tried."""
 
-    def __init__(self, refuse=()):
+    def __init__(self, refuse=(), error=DRIVER):
         self.refuse, self.tried, self.device = set(refuse), [], "cpu"
+        self.error = error
 
     def _maybe(self, mode):
         self.tried.append(mode)
         if mode in self.refuse:
-            raise RuntimeError(DRIVER)
+            raise RuntimeError(self.error)
 
     def to(self, device, *a, **kw):
         if str(device) == "cpu":          # the undo between two attempts
@@ -92,10 +94,23 @@ def test_everything_refused_raises_the_FIRST_error():
         try:
             P._place_pipe(pipe, "none")
         except RuntimeError as e:
-            assert "unknown error" in str(e), e
+            assert "out of memory" in str(e), e
         else:
             raise AssertionError("it must re-raise once no mode is left")
         assert pipe.tried == ["none", "model", "sequential"], pipe.tried
+
+
+def test_an_opaque_cuda_error_is_a_lost_card_and_tries_nothing_else():
+    import cz_gpu
+    with _OnCuda():
+        pipe = FakePipe(refuse=["none"], error="CUDA error: unknown error")
+        try:
+            P._place_pipe(pipe, "none")
+        except cz_gpu.GpuLost:
+            pass
+        else:
+            raise AssertionError("a dead CUDA context must stop the placement")
+        assert pipe.tried == ["none"], pipe.tried
 
 
 def test_asking_for_model_never_walks_back_up_to_none():

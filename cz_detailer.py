@@ -15,6 +15,7 @@ config. Settings: 'face_detailer_denoise' (0.35), 'face_detailer_max_faces'.
 import numpy as np
 from PIL import Image
 
+import cz_gpu
 from cz_core import CONFIG, profile_for_model, _log, _dbg
 
 DETAILER_ENABLED = bool(CONFIG.get("face_detailer", False))
@@ -328,6 +329,8 @@ def _detail_regions(image, boxes, prompt, seed, steps, denoise, kind,
             # failed on "CUDA error: out of memory". We empty it and retry once.
             ref = cz_pipeline.retry_on_oom(f"detailer {kind} {i + 1}", cz_pipeline._refine_whole,
                                            pipe, work, denoise, _steps, prompt or "", seed)
+        except cz_gpu.GpuError:
+            raise                # lost card or far too slow: not a region to skip
         except Exception as e:
             _log(f"detailer: refine failed on {kind} {i + 1} ({e})")
             if cz_pipeline.is_oom(e):

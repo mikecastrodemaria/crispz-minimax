@@ -37,7 +37,9 @@ def main(argv):
         t0 = time.time()
         # UTF-8 forced: the tests print non-ASCII labels, and a Windows console in
         # cp1252 would make the print fail rather than the test itself.
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        # The CI runners have no card: the stubbed renders must get past cz_gpu's refusal
+        # (tests/test_gpu_guard.py sets its own conditions).
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", CRISPZ_ALLOW_CPU_FALLBACK="1")
         path = os.path.join(TESTS, f)
         # The FLUX.3 test files are written for pytest (fixtures, monkeypatch, skipif) and
         # have no __main__ runner: run as a script they would import, do nothing and pass.

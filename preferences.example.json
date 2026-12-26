@@ -12,5 +12,9 @@
   "save_mode": "display",
   "output_dir": "out",
   "output_format": "png",
-  "time_log": ""
+  "time_log": "",
+  "allow_cpu_fallback": false,
+  "max_step_seconds": 90,
+  "keep_awake": true,
+  "gpu_telemetry": true
 }

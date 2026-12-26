@@ -29,6 +29,8 @@ import time
 import torch
 import torch.nn as nn
 
+import cz_gpu
+
 OFFICIAL_REPO = "MiniMaxAI/MiniMax-H3-Image"
 
 # The 6-step PDD grid the per-step output heads were distilled on (pdd_config.json).
@@ -1068,6 +1070,8 @@ class MiniMaxPipe:
     # -- the step hook -----------------------------------------------------------------
     def _on_step(self, block_state, i, t):
         ctx = self._ctx or {}
+        if ctx.get("watch") is not None:
+            ctx["watch"].tick()                           # raises StepTooSlow
         k = self._start + i                               # index on the full grid
         nxt = PDD_SIGMAS[min(k + 1, PDD_STEPS)]
         nref = int(getattr(block_state, "num_reference_rows", 0) or 0)
@@ -1194,11 +1198,19 @@ class MiniMaxPipe:
         self._cz_run_steps = PDD_STEPS - start
         self._ctx = ctx
         self._last_x0 = None
+        # The limit is checked before each DiT block too: a very slow step is cancelled
+        # shortly after the limit instead of at its end.
+        watch = ctx["watch"] = cz_gpu.StepWatch(PDD_STEPS - start)
+        hooks = [b.register_forward_pre_hook(watch.check)
+                 for b in getattr(self._mp.transformer, "transformer_blocks", None) or []]
         try:
-            images = self._mp(output="images", **kw)
+            with watch:
+                images = self._mp(output="images", **kw)
         except _Interrupted:
             images = [] if self._last_x0 is None else self._decode(self._last_x0, w, h, output_type)
         finally:
+            for hook in hooks:
+                hook.remove()
             _quiet_interrupt(False)
             self._ctx = None
             self._start = 0

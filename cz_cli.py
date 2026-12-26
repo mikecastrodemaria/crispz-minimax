@@ -14,6 +14,7 @@ import glob
 from PIL import Image
 
 import cz_core
+import cz_gpu
 import cz_pipeline
 import cz_esrgan
 from cz_prompt import resolve_seed, expand_prompt_pair
@@ -73,6 +74,7 @@ def serve_main(host="127.0.0.1", port=7861, idle_timeout=300):
         return 1
 
     os.makedirs(cz_esrgan.ESRGAN_DIR, exist_ok=True)
+    cz_gpu.EXIT_ON_LOSS = True
     app = FastAPI(title="crispz")
     lock = threading.Lock()
     state = {"last": time.time()}
@@ -315,6 +317,16 @@ def _xyz_cli_run(args, parser, model_name):
 
 
 def cli_main(argv=None):
+    """The entry point: a generation stopped by the graphics card guard gives one clear line
+    and its own exit code (5 = card lost), not a traceback."""
+    try:
+        return _cli_main(argv)
+    except cz_gpu.GpuError as e:
+        print(f"error: {e}" + (f" ({e.detail})" if e.detail else ""), file=sys.stderr)
+        return e.exit_code
+
+
+def _cli_main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(
@@ -827,6 +839,7 @@ def cli_main(argv=None):
                 _log(f"auth: login page enabled ({len(_pairs)} account(s))")
             else:
                 _log("auth: IGNORED (expected \"user:password\")")
+        cz_gpu.EXIT_ON_LOSS = True
         build_ui().launch(auth=_auth,
                           allowed_paths=[os.path.join(HERE, "styles", "samples"),
                                          os.path.join(HERE, "tags"),

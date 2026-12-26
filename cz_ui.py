@@ -365,6 +365,7 @@ if _perf_note:
 # the checkpoints/loras folders, the active LoRAs, Omni, the pipe caches, the offload, the
 # guidance, stop/progress + generation/orchestration. app reads the state through
 # cz_pipeline.NAME and sets cz_pipeline._PROGRESS / cz_pipeline._STOP from the UI handlers.
+import cz_gpu
 import cz_pipeline
 import cz_civitai
 import cz_detailer
@@ -574,6 +575,8 @@ def run(image, source_folder, esrgan_model, factor, denoise, steps, prompt, seed
                              f"esrgan {t['esrgan']:.1f}s + refine {t['refine']:.1f}s"
                              + (f" -> `{dst}`" if dst else " (display)"))
                 last_result, last_source = result, src.convert("RGB")
+            except cz_gpu.GpuLost:
+                raise            # the next files would all fail the same way
             except Exception as e:
                 lines.append(f"- `{os.path.basename(p)}` FAILED: {e}")
         lines.append(f"**Batch total: {time.time()-t_batch:.1f}s**")
@@ -3348,6 +3351,12 @@ def _ui_queue_run(items, history, progress=gr.Progress(track_tqdm=True)):
         except Exception as e:
             _log(f"job failed ({e}); continuing with next", mod="queue")
             rep = f"Job failed: {e}"
+        if cz_gpu.is_lost():
+            # Kept too: without this, the loop would drain the whole queue in seconds, each
+            # job refused in turn.
+            _q_persist(items)
+            _log(f"graphics card lost; {len(items)} job(s) stay in the queue", mod="queue")
+            break
         if cz_pipeline._STOP:
             # A job INTERRUPTED in mid-flight: it stays at the head of the queue (it
             # was not finished) and will be re-run whole on resume.

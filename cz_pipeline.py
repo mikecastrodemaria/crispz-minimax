@@ -56,7 +56,9 @@ DEFAULT_BASE_REPO = (os.environ.get("MINIMAX_MODEL") or engine.DEFAULT_REPO)
 DEFAULT_OMNI_REPO = DEFAULT_BASE_REPO
 from cz_esrgan import load_esrgan, esrgan_upscale
 from cz_imageio import _now_stamp
+import cz_gpu
 import cz_hw
+from cz_gpu import is_oom  # noqa: F401  (cz_ui / cz_detailer read it here)
 
 # Speed: allow TF32 (matmul/cudnn) on the GPU. A free win on Ampere+ for the residual
 # fp32 operations; the weights stay BF16. No effect outside CUDA.
@@ -66,6 +68,12 @@ if DEVICE == "cuda":
         torch.backends.cudnn.allow_tf32 = True
     except Exception:
         pass
+elif cz_gpu.allow_cpu_fallback():
+    _log("WARNING: no CUDA card found. allow_cpu_fallback is on: renders will run on the "
+         "CPU, several minutes a step.")
+else:
+    _log("WARNING: no CUDA card found. Every generation will be refused "
+         "(allow_cpu_fallback is off).")
 
 
 # The current model. An HF repo / diffusers folder -> BASE_REPO. A single-file checkpoint
@@ -408,12 +416,14 @@ _GPU_LOCK = threading.RLock()
 
 
 def _gpu_serial(fn):
-    """Decorator: runs fn under _GPU_LOCK (a single GPU generation at a time)."""
+    """Decorator of everything that renders: runs fn under _GPU_LOCK (a single GPU
+    generation at a time) and inside cz_gpu.generation (card checked first, PC kept awake,
+    a lost card turned into GpuLost)."""
     import functools
 
     @functools.wraps(fn)
     def _locked(*args, **kwargs):
-        with _GPU_LOCK:
+        with _GPU_LOCK, cz_gpu.generation(fn.__name__):
             return fn(*args, **kwargs)
     return _locked
 
@@ -555,6 +565,7 @@ def _cached_prompt_embeds(pipe, prompt, kw):
         return {name: (v.to(dev) if hasattr(v, "to") else v)
                 for name, v in zip(_EMBED_OUTS, hit) if name}
     except Exception as e:
+        cz_gpu.reraise_if_lost(e)
         _dbg(f"prompt embed cache off for this call ({type(e).__name__}: {e})")
         return None
 
@@ -3464,16 +3475,6 @@ def free_vram():
         torch.cuda.empty_cache()
 
 
-def is_oom(e):
-    """True when `e` is a lack of VRAM, in either of its two forms: torch's allocator one
-    ("CUDA out of memory. Tried to allocate ...") and a direct CUDA call's one ("CUDA error:
-    out of memory"). The second happens once torch's cache has reserved everything: a kernel
-    loaded on demand, or onnxruntime (the detailer's face detector), finds nothing left and
-    cannot claim anything back from that cache."""
-    s = str(e).lower()
-    return "out of memory" in s or "alloc_failed" in s
-
-
 def release_vram(offload=False, why=""):
     """Gives the driver back the VRAM that torch's cache holds in reserve, unloading
     nothing.
@@ -3552,6 +3553,7 @@ def restore_offload(pipe, why=""):
         else:
             pipe.to(DEVICE)
     except Exception as e:
+        cz_gpu.reraise_if_lost(e)
         _log(f"pipeline left on the CPU and NOT restored ({e}): restart crispz-minimax")
         return False
     _log(f"pipeline was left on the CPU{' after ' + why if why else ''} -> offload "
@@ -4336,6 +4338,7 @@ def _sync_adapters(pipe, wanted, applied, force=False, tag="LoRA"):
             _log(f"{tag}s hot-swapped (no model reload)")
         return True, wanted
     except Exception as e:
+        cz_gpu.reraise_if_lost(e)
         global _LAST_LORA_ERROR
         _LAST_LORA_ERROR = f"{type(e).__name__}: {e}"
         _log(f"{tag} hot-swap failed ({_LAST_LORA_ERROR})")
@@ -4367,6 +4370,7 @@ def _apply_engine_loras(pipe, force=False):
     try:
         pipe.set_loras(wanted)
     except Exception as e:
+        cz_gpu.reraise_if_lost(e)
         _LAST_LORA_ERROR = f"{type(e).__name__}: {e}"
         _log(f"LoRA application failed ({_LAST_LORA_ERROR}); none applied")
         try:
@@ -4442,6 +4446,7 @@ def _apply_engine_edit_loras(pipe, edit):
         try:
             pipe.set_loras(wanted)
         except Exception as e:
+            cz_gpu.reraise_if_lost(e)
             _APPLIED_LORAS, _APPLIED_EDIT_LORAS = [], []
             try:
                 pipe.set_loras([])
@@ -4573,6 +4578,7 @@ def _swap_transformer(pipe):
              "(VAE + text encoder kept, no full reload)")
         return True
     except Exception as e:
+        cz_gpu.reraise_if_lost(e)
         _log(f"transformer hot-swap failed ({e}); falling back to a full reload")
         _APPLIED_LORAS = []
         return False
@@ -4608,12 +4614,14 @@ def _place_pipe(pipe, off, what="base"):
     """Puts the pipeline where the offload mode asks, and survives a card that refuses.
 
     In 'none' the whole model is copied onto the card at once. With a big model that can
-    fail in the DRIVER rather than in torch's allocator -- "CUDA error: out of memory",
-    or the opaque "CUDA error: unknown error" -- and the user used to get a raw traceback
-    with nothing to act on. Every mode further down the ladder needs less VRAM ('model'
-    streams one model at a time, 'sequential' one layer), so we walk down it and say what
-    happened. If they all fail, the FIRST error is re-raised: it is the one that describes
-    the mode that was actually asked for.
+    fail in the DRIVER rather than in torch's allocator -- "CUDA error: out of memory" --
+    and the user used to get a raw traceback with nothing to act on. Every mode further
+    down the ladder needs less VRAM ('model' streams one model at a time, 'sequential' one
+    layer), so we walk down it and say what happened. If they all fail, the FIRST error is
+    re-raised: it is the one that describes the mode that was actually asked for.
+
+    Any other CUDA error ("CUDA error: unknown error") is a dead context: no other mode is
+    tried, cz_gpu.GpuLost is raised.
 
     Returns the pipeline: .to() returns a new reference, the two enable_* do not."""
     if DEVICE != "cuda":
@@ -4633,6 +4641,7 @@ def _place_pipe(pipe, off, what="base"):
                      f"'{mode}' (or 'auto') to go straight there next time.")
             return pipe
         except Exception as e:
+            cz_gpu.reraise_if_lost(e)
             if first is None:
                 first = e
             nxt = _OFFLOAD_LADDER[i + 1:]
@@ -4658,6 +4667,7 @@ def _ensure_base():
 """
     global _BASE_PIPE, _DERIVED, _LOADED_KEY, _BASE_SCHED_CONFIG, _APPLIED_LORAS
     global _TEXT_ENCODER_ACTIVE
+    cz_gpu.require_card()        # no card: refused before minutes of loading
     key = (BASE_REPO, ZIMAGE_TRANSFORMER, OFFLOAD_MODE, PRECISION)
     _dbg(f"_ensure_base key={key} cached={_LOADED_KEY}")
     if _BASE_PIPE is not None and _LOADED_KEY == key:
@@ -4849,6 +4859,7 @@ def get_pipe(kind="img2img"):
     return p
 
 
+@_gpu_serial
 def generate_omni(refs, prompt, negative, width, height, steps, seed,
                   guidance=None, honor_size=False, steps_explicit=False):
     """MiniMax-H3-Image editing from references (lot 4b): refs[0] is the image to edit, the
@@ -5208,7 +5219,6 @@ def reframe(image, ratio_w, ratio_h, fit, prompt, steps, seed, strength=1.0):
       fit='cover'   : the image fills the canvas at the ratio then is center-cropped (no
                       outpaint, a plain reframe/crop).
 """
-    from PIL import ImageDraw
     img = image.convert("RGB")
     w, h = img.size
     nw, nh = _ratio_canvas(ratio_w, ratio_h)
@@ -5220,8 +5230,15 @@ def reframe(image, ratio_w, ratio_h, fit, prompt, steps, seed, strength=1.0):
         out = resized.crop((left, top, left + nw, top + nh))
         _log(f"reframe cover: {w}x{h} -> {nw}x{nh} (crop, no fill)")
         return out
-    # contain -> the original is fitted without being enlarged, then the edges are
-    # outpainted.
+    return _reframe_contain(img, nw, nh, prompt, steps, seed, strength)
+
+
+@_gpu_serial
+def _reframe_contain(img, nw, nh, prompt, steps, seed, strength):
+    """reframe's 'contain' half, the one that renders: the original is fitted without being
+    enlarged, then the edges are outpainted."""
+    from PIL import ImageDraw
+    w, h = img.size
     from PIL import ImageFilter
     scale = min(nw / w, nh / h, 1.0)
     rw2, rh2 = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
@@ -5265,6 +5282,7 @@ def outpaint(image, ratio_w, ratio_h, prompt, steps, seed):
     return reframe(image, ratio_w, ratio_h, "contain", prompt, steps, seed)
 
 
+@_gpu_serial
 def outpaint_directions(image, mask, directions, prompt, steps, seed, strength=1.0, expand=0.3):
     """Directional outpaint (Fooocus-style): enlarges the image in the chosen directions
     among left/right/top/bottom, each by `expand` (a fraction of the original dimension), by
@@ -5373,6 +5391,7 @@ def outpaint_canvas(image, directions, expand=0.3, mask=None, gray=OUTPAINT_GRAY
     return canvas, m, (left, top)
 
 
+@_gpu_serial
 def outpaint_lora(image, directions, prompt, steps, seed, mask=None, expand=0.3,
                   weight=None, keep_original=True):
     """Outpaint through an outpaint LoRA (cz_edit_loras.OUTPAINT_PRESET, CivitAI
@@ -5544,7 +5563,6 @@ def _refine_tiled(pipe, image, denoise, steps, prompt, seed, tile, overlap):
 # Orchestration: process_one, the txt2img batch (run/_gen_meta stay in app.py because
 # run emits gr.Error for the UI).
 # ----------------------------------------------------------------------------
-@_gpu_serial
 def refine_tiling_notes(w, h, denoise, prompt, auto_tile=True, refine_tile=None):
     """What the refine of a w x h image will change behind the caller's back: when it
     runs in tiles, the per-tile denoise cap and the per-tile prompt. One sentence per
@@ -5567,6 +5585,7 @@ def refine_tiling_notes(w, h, denoise, prompt, auto_tile=True, refine_tile=None)
     return notes
 
 
+@_gpu_serial
 def process_one(image, esrgan_model, factor, denoise, steps, prompt, seed, tile, overlap,
                 refine_tile=DEFAULT_REFINE_TILE, refine_overlap=DEFAULT_REFINE_OVERLAP,
                 do_esrgan=True, refine_first=False, apply_force_ratio=False,

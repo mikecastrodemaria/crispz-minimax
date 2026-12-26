@@ -4,6 +4,28 @@ All notable changes to crispz-minimax. The "0.1.0 (crispz-ideogram)" entry and t
 below it are crispz-ideogram's, crispz-flux3's and crispz-klein's history, kept as is.
 The app version lives in `cz_core.py` (`APP_VERSION`) and is shown in the browser tab title.
 
+## Unreleased: a lost graphics card stops the engine
+
+- **No silent CPU render** (2026-12-26): the card dropped off the bus during a series, the
+  app was started again without it and rendered on the CPU at 277 s a step. Before each
+  generation, `cz_gpu.py` now checks that CUDA is available and that a small operation
+  succeeds; otherwise `graphics card unavailable, generation cancelled`. The CPU is used
+  only with `allow_cpu_fallback` (new, off by default).
+- **A CUDA error during a render is not retried** in the same process: it becomes `GpuLost`,
+  goes through the offload ladder, the LoRA and transformer hot swaps and the detailer
+  (which used to log it and carry on), then the app quits. This includes `CUDA error:
+  unknown error`, which a full card can also cause. "Out of memory" keeps its retry.
+- **CLI protocol v1**: exit code 5 and `"error_code": "gpu_lost"` for a lost card,
+  `"error_code": "step_too_slow"` for a cancelled image. The driver's text is in `detail`.
+- **Speed limit**: `max_step_seconds` (90 by default) cancels a generation whose step takes
+  longer. A step still stuck at twice that time makes the process quit.
+- **No sleep during a render** on Windows (`keep_awake`), released at the end, errors
+  included. **Telemetry** (`gpu_telemetry`): temperature, power, memory and PCIe link at the
+  start and end of each generation.
+- **GPU lock**: edits, reframe, directional outpaint and upscale did not take it, so two
+  renders could run at once. They do now.
+- The queue keeps its jobs when the card is lost.
+
 ## Unreleased — Vision Mix: a real merge (no more "image 1, image 2") + ✎ directives
 
 - **Compose instruction hardened** (2026-12-24, whole family): the default now tells

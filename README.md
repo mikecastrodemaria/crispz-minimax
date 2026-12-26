@@ -165,6 +165,20 @@ hat with no head under it, in our test); with it, strength 1.0 gives a clean res
 Known limit: a directional outpaint can leave a visible change of tone where the new
 band meets the picture; Reframe (contain) gave clean results on the same image.
 
+## When the graphics card is lost
+
+Before each generation the app checks that the card is there and computes. If not, it
+stops with `graphics card unavailable, generation cancelled`; it never renders on the CPU
+unless `allow_cpu_fallback` is set to `true`. If the card fails during a render, nothing is
+retried: the error is shown, then the app quits with exit code 5 (the queue is kept). A
+full card ("out of memory") is still handled as before, by freeing the memory and trying
+once more.
+
+Settings (`preferences.json` or `config.txt`): `allow_cpu_fallback` (false),
+`max_step_seconds` (90, a slower step cancels the generation, 0 = no limit), `keep_awake`
+(true, Windows only: no sleep during a render), `gpu_telemetry` (true, one `nvidia-smi`
+line at the start and end of each generation).
+
 ## Command line
 
 `README_CLI.md` describes the CLI and the crispz protocol v1. Quick render:
