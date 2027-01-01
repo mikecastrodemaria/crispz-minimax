@@ -3031,6 +3031,51 @@ def set_offload_mode(mode):
         _log(f"offload -> {OFFLOAD_MODE}: pipeline invalidated -> will reload")
 
 
+# Threshold (GB) of VRAM held by OTHER processes beyond which we warn before loading
+# a model. Two instances sharing the GPU push the VRAM into shared RAM: renders go from 2 s
+# to 300+ s/step with no error message.
+# 0 = guard disabled.
+try:
+    GPU_BUSY_WARN_GB = float(CONFIG.get("gpu_busy_warn_gb", 2.0) or 0)
+except Exception:
+    GPU_BUSY_WARN_GB = 2.0
+
+
+def gpu_foreign_vram_gb():
+    """VRAM (GB) used on the GPU by processes OTHER than this one.
+    mem_get_info gives the device's real free/total; what we occupy ourselves is
+    `memory_reserved` (torch's allocator). The difference comes from elsewhere: another
+    instance of the app, ComfyUI, a game, a browser with hardware acceleration."""
+    if DEVICE != "cuda":
+        return 0.0
+    try:
+        free, total = torch.cuda.mem_get_info()
+        ours = torch.cuda.memory_reserved()
+        return max(0.0, (total - free - ours) / 1024**3)
+    except Exception as e:
+        _dbg(f"mem_get_info unavailable: {e}")
+        return 0.0
+
+
+def gpu_busy_warning():
+    """A warning message (str) when another process holds the GPU, otherwise ''.
+    Consumed by the UI (the status banner) and the CLI (stderr) before a load."""
+    if GPU_BUSY_WARN_GB <= 0:
+        return ""
+    used = gpu_foreign_vram_gb()
+    if used < GPU_BUSY_WARN_GB:
+        return ""
+    try:
+        total = torch.cuda.get_device_properties(0).total_memory / 1024**3
+    except Exception:
+        total = 0.0
+    return (f"another process is using {used:.1f} GB of VRAM"
+            + (f" out of {total:.0f} GB" if total else "")
+            + " - sharing the GPU makes renders spill to shared RAM "
+              "(seconds -> minutes per step). Close the other app "
+              "(ComfyUI, a second crispz instance, a game) for full speed.")
+
+
 # ---- Offload 'auto': a VRAM test at load time + a runtime safety net (cz_hw) ----
 
 def _hw_profile_path():
@@ -3472,7 +3517,15 @@ def free_vram():
     _embed_cache_clear(" (VRAM freed)")
     gc.collect()
     if DEVICE == "cuda":
-        torch.cuda.empty_cache()
+        try:
+            torch.cuda.empty_cache()
+        except Exception as e:
+            # After a hard "CUDA error: out of memory" the context can be wedged: EVERY
+            # CUDA call fails, this one included. Freeing is best-effort - raising here
+            # would turn one failed render into a crash of the NEXT handler too (seen
+            # 2026-12-29: set_offload_mode -> free_vram -> empty_cache traceback).
+            _log(f"WARNING: empty_cache failed ({str(e).strip().splitlines()[0]}) "
+                 "- the CUDA context looks unrecoverable, restart crispz-minimax")
 
 
 def release_vram(offload=False, why=""):
@@ -3579,7 +3632,26 @@ def retry_on_oom(what, fn, *args, **kwargs):
         if attempt == 1:
             _log(f"{what}: out of VRAM ({str(err).strip().splitlines()[0]}), "
                  f"freeing it and retrying once")
-        release_vram(offload=True, why=what)
+            # Name the culprit NOW: the load-time check only sees processes that were
+            # already there, not one (another crispz, ComfyUI, Ollama) that grabbed the
+            # GPU mid-session (seen 2026-12-30: a Studio instance took ~10 GB and ESRGAN
+            # died with no hint). Best-effort: a wedged context returns '' silently.
+            busy = gpu_busy_warning()
+            if busy:
+                _log(f"WARNING: {busy}")
+        try:
+            release_vram(offload=True, why=what)
+        except Exception as e2:
+            # A wedged CUDA context fails here too; the original error matters more.
+            _dbg(f"{what}: release_vram failed after the OOM ({e2})")
+    if "cuda error" in str(err).lower():
+        # The RAW driver form (not torch's allocator one): after it the process's CUDA
+        # context is usually unrecoverable - every later call fails with the same error.
+        raise RuntimeError(
+            f"{what}: the GPU driver returned a hard 'CUDA error: out of memory' twice. "
+            "The CUDA context is probably unrecoverable: restart crispz-minimax. If another "
+            "app held VRAM (the log's 'another process is using X GB' warning), close it "
+            "first.") from None
     raise err
 
 
@@ -5097,8 +5169,7 @@ def _extend_to_ratio(image, ratio_w, ratio_h, prompt, steps, seed):
     if EXTEND_DENOISE > 0.001:
         _log(f"extend: seam-blend pass (img2img denoise {EXTEND_DENOISE:.2f}, "
              "original centre kept)")
-        refined = _refine_whole(get_pipe("img2img"), out, EXTEND_DENOISE,
-                                steps, prompt, seed)
+        refined = _refine_whole(out, EXTEND_DENOISE, steps, prompt, seed)
         # Paste-back mask: white = take the harmonised pass (the bands + a transition
         # margin STRADDLING the seam), black = keep the original. The margin reaches into
         # the original image then is feathered -> a blended join, an intact centre.
@@ -5451,19 +5522,23 @@ def _make_generator(seed):
 
 
 @_gpu_serial
-def _refine_whole(pipe, image, denoise, steps, prompt, seed):
+def _refine_whole(image, denoise, steps, prompt, seed):
     """A Qwen-Image img2img pass over the whole image (or over one tile). The slicing is
     set according to the size really processed: a 1024 tile -> OFF (fast), whole 2K+ -> ON.
     IMPORTANT: width/height = the image's size (aligned on 16) are passed. Otherwise
     Qwen-Image img2img falls back to its default (height = default_sample_size *
     vae_scale_factor = 1024) and RESIZES the input to 1024x1024 -> the ratio is crushed (a
-    bug). Forcing the input's dimensions preserves the original ratio in upscale/img2img."""
+    bug). Forcing the input's dimensions preserves the original ratio in upscale/img2img.
+    Takes NO pipe argument on purpose: in CPython an argument stays referenced by the
+    CALLER's frame for the whole call, so the mid-run offload downgrade's free_vram()
+    could never release the old pipeline and a second one stacked next to it
+    (OOM cascade seen 2026-12-30). Each attempt fetches the current pipe itself."""
     w = round_to_multiple(image.width, 16)
     h = round_to_multiple(image.height, 16)
     # Two attempts at most: the VRAM guard at the first step (see generate), then a retry in 'model'.
     for _attempt in (0, 1):
-        pipe = _fresh(pipe, "img2img")       # the caller's pipe may have been released
-        _set_slicing(pipe, max(image.size))   # to set again on the pipe the retry reloaded
+        pipe = get_pipe("img2img")   # a dict hit when nothing changed; the downgraded one on retry
+        _set_slicing(pipe, max(image.size))
         out = _qwen_call(
             pipe,
             prompt=prompt or "",
@@ -5475,13 +5550,10 @@ def _refine_whole(pipe, image, denoise, steps, prompt, seed):
             **_cfg(None),
             **_step_end_kwargs(int(steps), w, h),
         ).images[0]
-        if not _VRAM_DOWNGRADE:
+        pipe = None   # drop the only live reference BEFORE the downgrade check:
+        # its free_vram() must actually release the pipeline
+        if not _consume_vram_downgrade():
             return out
-        pipe = None                  # see generate(). The CALLER may still hold the
-                                     # pipe: free_vram releases the wrapper's weights
-                                     # anyway (the adapter's release)
-        _consume_vram_downgrade()
-        pipe = get_pipe("img2img")   # reload with the downgraded offload
     return out
 
 
@@ -5502,7 +5574,7 @@ def _feather_mask_np(th, tw, overlap, left, right, top, bottom):
     return mask
 
 
-def _refine_tiled(pipe, image, denoise, steps, prompt, seed, tile, overlap):
+def _refine_tiled(image, denoise, steps, prompt, seed, tile, overlap):
     """A Z-Image pass in tiles with feathered recomposition (Ultimate SD Upscale style).
     Caps the VRAM peak (one tile at a time) and makes 4K+ possible without seams.
     The same linear ramp + overlap-add as esrgan_upscale, but at scale 1 on PIL."""
@@ -5512,7 +5584,7 @@ def _refine_tiled(pipe, image, denoise, steps, prompt, seed, tile, overlap):
     if w <= tile and h <= tile:
         # A single tile = the whole image -> no duplication possible: the requested
         # denoise.
-        return _refine_whole(pipe, image, denoise, steps, prompt, seed)
+        return _refine_whole(image, denoise, steps, prompt, seed)
     # Anti-duplication 1: an empty prompt per tile (the global prompt describes the
     # whole composition).
     prompt = _tile_prompt(prompt)
@@ -5545,7 +5617,7 @@ def _refine_tiled(pipe, image, denoise, steps, prompt, seed, tile, overlap):
             _progress(0.45 + 0.5 * (i - 1) / max(1, total), f"Refine tile {i}/{total}")
             crop = image.crop((x1, y1, x2, y2))
             _t_tile = time.time()
-            out = _refine_whole(pipe, crop, denoise, steps, prompt, seed)
+            out = _refine_whole(crop, denoise, steps, prompt, seed)
             _log(f"  tile {i}/{total} ({cw}x{ch}) in {time.time() - _t_tile:.1f}s{_vram_str()}")
             if out.size != (cw, ch):
                 out = out.resize((cw, ch), Image.LANCZOS)
@@ -5640,7 +5712,8 @@ auto_tile=False -> a whole-image refine stays whole whatever its size (the proto
 
     def _refine_stage(img):
         t0 = time.time()
-        pipe = load_pipe()
+        load_pipe()   # ensure the base is loaded; no local reference is kept - the
+        # refine helpers fetch the derived img2img pipe themselves (see _refine_tiled)
         rw, rh = img.size
         rt = int(refine_tile)
         # Anti-crash guard rail: a whole-image refine that is too large (4K+) -> auto-tiling.
@@ -5649,13 +5722,13 @@ auto_tile=False -> a whole-image refine stays whole whatever its size (the proto
             _log(f"refine: image {rw}x{rh} > {_AUTO_TILE_ABOVE}px -> auto-tiling (tile {rt}) "
                  "to avoid the VRAM spike (rules: auto_refine_tile_above, auto_refine_tile)")
         if rt > 0:
-            out = _refine_tiled(pipe, img, denoise, steps, prompt, seed,
+            out = _refine_tiled(img, denoise, steps, prompt, seed,
                                 rt, int(refine_overlap) or 64)
         else:
             _log(f"Qwen refine: whole image {rw}x{rh}, denoise {float(denoise):.2f}, "
                  f"{int(steps)} steps ...")
             _progress(0.5, f"Qwen refine {rw}x{rh}...")
-            out = _refine_whole(pipe, img, denoise, steps, prompt, seed)
+            out = _refine_whole(img, denoise, steps, prompt, seed)
         timings["refine"] += time.time() - t0
         return out
 

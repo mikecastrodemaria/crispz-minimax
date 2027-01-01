@@ -108,6 +108,17 @@ def test_retry_on_oom_leaves_other_errors_alone():
     assert tries == [1] and rel.calls == [], (tries, rel.calls)
 
 
+def test_refine_helpers_take_no_pipe_argument():
+    """A pipe passed as an argument stays referenced by the CALLER's frame and by the
+    _gpu_serial wrapper's *args for the whole call: the mid-run offload downgrade's
+    free_vram() could then never release it, and a second pipeline stacked next
+    to it (OOM cascade seen 2026-12-30). The helpers must fetch the pipe themselves."""
+    import inspect
+    import cz_pipeline
+    for fn in (cz_pipeline._refine_whole, cz_pipeline._refine_tiled):
+        assert "pipe" not in inspect.signature(fn).parameters, fn
+
+
 def test_release_vram_offloads_only_a_hooked_base_pipe():
     import cz_pipeline
 
@@ -158,7 +169,7 @@ def test_detailer_retries_a_pass_that_ran_out_of_vram():
         return
     tries = []
 
-    def refine(pipe, work, denoise, steps, prompt, seed):
+    def refine(work, denoise, steps, prompt, seed):
         tries.append(seed)
         if len(tries) == 1:
             raise RuntimeError(OOM)
@@ -176,7 +187,7 @@ def test_detailer_skips_the_other_regions_when_still_out_of_vram():
         return
     tries = []
 
-    def refine(pipe, work, denoise, steps, prompt, seed):
+    def refine(work, denoise, steps, prompt, seed):
         tries.append(seed)
         raise RuntimeError(OOM)
 
